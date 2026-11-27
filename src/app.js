@@ -17,6 +17,12 @@ require('./lib/firebase');
 
 const app = express();
 
+// The API runs behind a single reverse proxy (nginx / load balancer). Trust one
+// hop so req.ip is the real client IP from X-Forwarded-For. Without this, every
+// request looks like it comes from the proxy, so the rate limiters below put all
+// users in one bucket and OTP login locks out everyone after 10 attempts.
+app.set('trust proxy', 1);
+
 // Middleware
 const allowedOrigins = process.env.FRONTEND_URL
   ? process.env.FRONTEND_URL.split(',').map(s => s.trim())
