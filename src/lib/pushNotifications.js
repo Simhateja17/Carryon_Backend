@@ -91,7 +91,7 @@ async function sendPushToUserIds(userIds, notification, data = {}) {
   const targetUserIds = dedupe(userIds);
   const devices = await getActivePushDevicesForUsers(targetUserIds);
   const tokens = devices.map((device) => device.token);
-  const pushResult = await sendPushNotifications(tokens, notification, data);
+  const pushResult = await sendPushNotifications(tokens, notification, data, { audience: 'customer' });
   return {
     devices,
     noDeviceActorIds: targetUserIds.filter((userId) => !devices.some((device) => device.userId === userId)),
@@ -103,7 +103,7 @@ async function sendPushToDriverIds(driverIds, notification, data = {}, options =
   const targetDriverIds = dedupe(driverIds);
   const devices = await getActivePushDevicesForDrivers(targetDriverIds);
   const tokens = devices.map((device) => device.token);
-  const pushResult = await sendPushNotifications(tokens, notification, data, options);
+  const pushResult = await sendPushNotifications(tokens, notification, data, { ...options, audience: 'driver' });
   return {
     devices,
     noDeviceActorIds: targetDriverIds.filter((driverId) => !devices.some((device) => device.driverId === driverId)),

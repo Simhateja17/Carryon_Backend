@@ -11,14 +11,44 @@ function isInvalidTokenError(error) {
 }
 
 // Initialize Firebase Admin SDK
-// Supports both:
-// 1. GOOGLE_APPLICATION_CREDENTIALS env var (path to service-account.json)
-// 2. FIREBASE_SERVICE_ACCOUNT env var (JSON string of service account)
+//
+// The customer app and the driver app live in separate Firebase projects, and a
+// service account can only send pushes to apps in its own project. So we keep
+// two Admin apps:
+//   - default app  -> customer app project (FIREBASE_SERVICE_ACCOUNT, or the fallbacks below)
+//   - "driver" app -> driver app project   (FIREBASE_DRIVER_SERVICE_ACCOUNT)
+// If FIREBASE_DRIVER_SERVICE_ACCOUNT is unset, driver pushes fall back to the
+// default app (the old single-project behaviour).
+//
+// Default app credential sources, in order:
+// 1. FIREBASE_SERVICE_ACCOUNT env var (JSON string of service account)
+// 2. GOOGLE_APPLICATION_CREDENTIALS env var (path to service-account.json)
 // 3. service-account.json file in project root
 
+const DRIVER_APP_NAME = 'driver';
+
+function initializeDriverFirebase() {
+  if (!process.env.FIREBASE_DRIVER_SERVICE_ACCOUNT) return null;
+  const existing = admin.apps.find((app) => app && app.name === DRIVER_APP_NAME);
+  if (existing) return existing;
+  try {
+    const serviceAccount = JSON.parse(process.env.FIREBASE_DRIVER_SERVICE_ACCOUNT);
+    const app = admin.initializeApp(
+      { credential: admin.credential.cert(serviceAccount) },
+      DRIVER_APP_NAME
+    );
+    console.log('[firebase] Initialized driver app with FIREBASE_DRIVER_SERVICE_ACCOUNT env var');
+    return app;
+  } catch (err) {
+    console.error('[firebase] Failed to initialize driver app:', err.message);
+    return null;
+  }
+}
+
 function initializeFirebase() {
-  if (admin.apps.length > 0) {
-    return admin.apps[0];
+  const existingDefault = admin.apps.find((app) => app && app.name === '[DEFAULT]');
+  if (existingDefault) {
+    return existingDefault;
   }
 
   try {
@@ -63,7 +93,13 @@ function initializeFirebase() {
   }
 }
 
-initializeFirebase();
+const defaultApp = initializeFirebase();
+const driverApp = initializeDriverFirebase();
+
+function messagingFor(audience) {
+  if (audience === 'driver' && driverApp) return driverApp.messaging();
+  return defaultApp ? defaultApp.messaging() : null;
+}
 
 /**
  * Send FCM push notification to multiple device tokens.
@@ -74,10 +110,12 @@ initializeFirebase();
  * @param {string} [options.androidChannelId] - Android notification channel id (defaults to the general channel)
  * @param {string} [options.androidSound] - Android raw resource name, no extension (e.g. "alert_sonar")
  * @param {string} [options.apnsSound] - APNs bundled sound file name, with extension (e.g. "alert_sonar.caf")
+ * @param {'customer'|'driver'} [options.audience] - Which app's Firebase project to send through (defaults to customer)
  * @returns {Promise<{ successCount: number, failureCount: number, failedTokens: string[], invalidTokens: string[], cleanedInvalidTokens: number }>}
  */
 async function sendPushNotifications(tokens, notification, data = {}, options = {}) {
-  if (admin.apps.length === 0) {
+  const messaging = messagingFor(options.audience);
+  if (!messaging) {
     console.warn('[firebase] Not initialized — skipping push notification');
     return {
       successCount: 0,
@@ -147,7 +185,7 @@ async function sendPushNotifications(tokens, notification, data = {}, options = 
   // Use sendEachForMulticast for batch sending
   if (tokens.length === 1) {
     try {
-      await admin.messaging().send({ ...message, token: tokens[0] });
+      await messaging.send({ ...message, token: tokens[0] });
       results.successCount = 1;
     } catch (err) {
       console.error(`[firebase] Failed to send to token: ${err.message}`);
@@ -159,7 +197,7 @@ async function sendPushNotifications(tokens, notification, data = {}, options = 
     }
   } else {
     try {
-      const response = await admin.messaging().sendEachForMulticast({
+      const response = await messaging.sendEachForMulticast({
         ...message,
         tokens,
       });
