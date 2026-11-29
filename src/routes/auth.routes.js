@@ -14,6 +14,8 @@ const {
   assertUniquePhone,
   sendSmsOtp,
   verifySmsOtp,
+  sendEmailOtp,
+  verifyEmailOtp,
 } = require('../services/authOtp');
 
 const router = Router();
@@ -47,6 +49,10 @@ function phoneOnlyEmail(phone) {
   return `phone-${normalized.slice(1)}@phone.carryon.local`;
 }
 
+function isPhoneOnlyEmail(email = '') {
+  return /@phone\.carryon\.local$/.test(email);
+}
+
 // POST /api/auth/send-otp — Send OTP via Supabase Auth SMS provider
 router.post('/send-otp', async (req, res, next) => {
   const { mode = 'login' } = req.body;
@@ -67,6 +73,7 @@ router.post('/send-otp', async (req, res, next) => {
   try {
     console.log(`[auth] send-otp request for ${email ? maskEmail(email) : maskPhone(requestedPhone)} (mode=${mode})`);
     let phone = requestedPhone;
+    let channel = 'sms';
 
     // Mode-based guards
     if (mode === 'login') {
@@ -80,8 +87,19 @@ router.post('/send-otp', async (req, res, next) => {
       email = existingUser.email;
       phone = normalizePhone(existingUser.phone);
       if (!phone) {
-        return next(new AppError('This account does not have a valid phone number. Please contact support.', 400));
+        if (!email || isPhoneOnlyEmail(email)) {
+          return next(new AppError('This account does not have a valid phone number. Please contact support.', 400));
+        }
+        channel = 'email';
       }
+    } else if (mode === 'signup' && !phone && email) {
+      // Older app builds sign up with name + email only (no phone field) — verify via email OTP.
+      const existingUser = await prisma.user.findUnique({ where: { email } });
+      if (existingUser) {
+        console.error(`[auth] send-otp blocked: signup requested for existing user ${maskEmail(email)}`);
+        return next(new AppError('An account with this email already exists. Please log in.', 400));
+      }
+      channel = 'email';
     } else if (mode === 'signup') {
       if (!phone) {
         return next(new AppError('A valid phone number is required.', 400));
@@ -104,10 +122,16 @@ router.post('/send-otp', async (req, res, next) => {
       return next(new AppError('Invalid OTP mode.', 400));
     }
 
+    if (channel === 'email') {
+      await sendEmailOtp(email);
+      console.log(`[auth] OTP sent to ${maskEmail(email)} via email (mode=${mode})`);
+      return res.json({ success: true, message: 'OTP sent successfully.', channel, maskedEmail: maskEmail(email) });
+    }
+
     const sent = await sendSmsOtp(phone);
 
     console.log(`[auth] OTP sent to ${email ? maskEmail(email) : 'phone-only account'} via SMS ${sent.maskedPhone}`);
-    res.json({ success: true, message: 'OTP sent successfully.', maskedPhone: sent.maskedPhone });
+    res.json({ success: true, message: 'OTP sent successfully.', channel, maskedPhone: sent.maskedPhone });
   } catch (err) {
     console.error('[auth] send-otp failed: unexpected error', {
       email: maskEmail(email),
@@ -148,6 +172,7 @@ router.post('/verify-otp', async (req, res, next) => {
     const normalizedOtp = normalizeOtp(otp);
     let phone = requestedPhone;
     let signupExistingPhoneUser = false;
+    let channel = 'sms';
 
     if (mode === 'login') {
       const existingUser = email
@@ -158,6 +183,14 @@ router.post('/verify-otp', async (req, res, next) => {
       }
       email = existingUser.email;
       phone = normalizePhone(existingUser.phone);
+      if (!phone) {
+        if (!email || isPhoneOnlyEmail(email)) {
+          return next(new AppError('This account does not have a valid phone number. Please contact support.', 400));
+        }
+        channel = 'email';
+      }
+    } else if (mode === 'signup' && !phone && email) {
+      channel = 'email';
     } else if (mode === 'signup') {
       if (!phone) {
         return next(new AppError('A valid phone number is required.', 400));
@@ -175,7 +208,9 @@ router.post('/verify-otp', async (req, res, next) => {
       return next(new AppError('Invalid OTP mode.', 400));
     }
 
-    const { token, refreshToken, expiresIn } = await verifySmsOtp({ phone, otp: normalizedOtp });
+    const { token, refreshToken, expiresIn } = channel === 'email'
+      ? await verifyEmailOtp({ email, otp: normalizedOtp })
+      : await verifySmsOtp({ phone, otp: normalizedOtp });
 
     // Create or find user in Prisma
     let user = await prisma.user.findUnique({ where: { email } });
@@ -189,7 +224,7 @@ router.post('/verify-otp', async (req, res, next) => {
       }
     }
     const isNewUser = !user;
-    if (isNewUser) {
+    if (isNewUser && phone) {
       await assertUniquePhone({ prisma, model: 'user', phone, excludingEmail: email });
     }
 
@@ -209,7 +244,7 @@ router.post('/verify-otp', async (req, res, next) => {
       user = await prisma.user.findUnique({ where: { email } });
     }
 
-    console.log(`[auth] OTP verified for ${maskEmail(email)} via SMS ${maskPhone(phone)} (mode=${mode})`);
+    console.log(`[auth] OTP verified for ${maskEmail(email)} via ${channel === 'email' ? 'email' : `SMS ${maskPhone(phone)}`} (mode=${mode})`);
     res.json({
       success: true,
       message: 'OTP verified successfully.',

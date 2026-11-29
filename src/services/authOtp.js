@@ -135,6 +135,58 @@ async function sendSmsOtp(phone) {
   return { phone: normalizedPhone, maskedPhone: maskPhone(normalizedPhone) };
 }
 
+function sessionTokens(data) {
+  const accessToken = data?.session?.access_token;
+  const refreshToken = data?.session?.refresh_token;
+  const expiresIn = data?.session?.expires_in;
+  if (!accessToken || !refreshToken || !expiresIn) {
+    throw new AppError('Verification failed. Please try again.', 500);
+  }
+  return { token: accessToken, refreshToken, expiresIn };
+}
+
+// Email OTP: kept for app builds that only send an email address (no phone field).
+async function sendEmailOtp(email) {
+  const normalizedEmail = normalizeEmail(email);
+  if (!normalizedEmail) throw new AppError('A valid email address is required.', 400);
+  const { error } = await getSupabaseAdmin().auth.signInWithOtp({
+    email: normalizedEmail,
+    options: { shouldCreateUser: true },
+  });
+
+  if (error) {
+    console.error('[auth-otp] Email OTP send failed', {
+      message: error.message,
+      status: error.status ?? null,
+      code: error.code ?? null,
+    });
+    throw new AppError('Failed to send verification code. Please try again.', 500);
+  }
+
+  return { email: normalizedEmail };
+}
+
+async function verifyEmailOtp({ email, otp }) {
+  const normalizedEmail = normalizeEmail(email);
+  if (!normalizedEmail) throw new AppError('A valid email address is required.', 400);
+  const { data, error } = await getSupabaseAdmin().auth.verifyOtp({
+    email: normalizedEmail,
+    token: String(otp || '').trim(),
+    type: 'email',
+  });
+
+  if (error) {
+    console.error('[auth-otp] Email OTP verify failed', {
+      message: error.message,
+      status: error.status ?? null,
+      code: error.code ?? null,
+    });
+    throw new AppError('Incorrect or expired code. Please try again.', 400);
+  }
+
+  return { ...sessionTokens(data), email: normalizedEmail };
+}
+
 async function verifySmsOtp({ phone, otp }) {
   const normalizedPhone = requirePhone(phone);
   const token = String(otp || '').trim();
@@ -154,14 +206,7 @@ async function verifySmsOtp({ phone, otp }) {
     throw new AppError('Incorrect or expired code. Please try again.', 400);
   }
 
-  const accessToken = data.session?.access_token;
-  const refreshToken = data.session?.refresh_token;
-  const expiresIn = data.session?.expires_in;
-  if (!accessToken || !refreshToken || !expiresIn) {
-    throw new AppError('Verification failed. Please try again.', 500);
-  }
-
-  return { token: accessToken, refreshToken, expiresIn, phone: normalizedPhone };
+  return { ...sessionTokens(data), phone: normalizedPhone };
 }
 
 module.exports = {
@@ -174,4 +219,6 @@ module.exports = {
   resolveUniqueByPhone,
   sendSmsOtp,
   verifySmsOtp,
+  sendEmailOtp,
+  verifyEmailOtp,
 };

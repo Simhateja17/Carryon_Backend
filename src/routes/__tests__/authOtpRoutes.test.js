@@ -170,4 +170,107 @@ describe('customer OTP auth routes', () => {
       },
     });
   });
+
+  describe('email-only clients (older app builds without a phone field)', () => {
+    const emailUser = {
+      id: 'user-2',
+      email: 'rider@example.com',
+      name: 'Rider',
+      phone: '',
+      isVerified: true,
+    };
+
+    test('signup send-otp with only an email sends an email OTP', async () => {
+      mockPrisma.user.findUnique.mockResolvedValue(null);
+
+      const response = await invokeRoute(require('../auth.routes'), 'POST', '/send-otp', {
+        body: { mode: 'signup', email: 'Rider@Example.com' },
+      });
+
+      expect(response.status).toBe(200);
+      expect(response.body).toMatchObject({ success: true, channel: 'email' });
+      expect(mockSignInWithOtp).toHaveBeenCalledWith({
+        email: 'rider@example.com',
+        options: { shouldCreateUser: true },
+      });
+    });
+
+    test('signup send-otp with only an email rejects an existing email account', async () => {
+      mockPrisma.user.findUnique.mockResolvedValue(emailUser);
+
+      const response = await invokeRoute(require('../auth.routes'), 'POST', '/send-otp', {
+        body: { mode: 'signup', email: 'rider@example.com' },
+      });
+
+      expect(response.status).toBe(400);
+      expect(response.body.message).toMatch(/already exists/);
+      expect(mockSignInWithOtp).not.toHaveBeenCalled();
+    });
+
+    test('signup send-otp with neither phone nor email still fails', async () => {
+      const response = await invokeRoute(require('../auth.routes'), 'POST', '/send-otp', {
+        body: { mode: 'signup' },
+      });
+
+      expect(response.status).toBe(400);
+      expect(mockSignInWithOtp).not.toHaveBeenCalled();
+    });
+
+    test('signup verify-otp with only an email verifies via email and creates the user', async () => {
+      mockPrisma.user.findUnique.mockResolvedValue(null);
+      mockPrisma.user.create.mockResolvedValue({ ...emailUser, name: 'New Rider' });
+
+      const response = await invokeRoute(require('../auth.routes'), 'POST', '/verify-otp', {
+        body: { mode: 'signup', email: 'rider@example.com', otp: '123456', name: 'New Rider' },
+      });
+
+      expect(response.status).toBe(200);
+      expect(response.body).toMatchObject({ success: true, token: 'access-token', isNewUser: true });
+      expect(mockVerifyOtp).toHaveBeenCalledWith({
+        email: 'rider@example.com',
+        token: '123456',
+        type: 'email',
+      });
+      expect(mockPrisma.user.create).toHaveBeenCalledWith({
+        data: { email: 'rider@example.com', name: 'New Rider', phone: '', isVerified: true },
+      });
+      expect(mockPrisma.$queryRawUnsafe).not.toHaveBeenCalled();
+    });
+
+    test('login for an account without a phone falls back to email OTP', async () => {
+      mockPrisma.user.findUnique.mockResolvedValue(emailUser);
+
+      const sendResponse = await invokeRoute(require('../auth.routes'), 'POST', '/send-otp', {
+        body: { mode: 'login', email: 'rider@example.com' },
+      });
+      expect(sendResponse.status).toBe(200);
+      expect(mockSignInWithOtp).toHaveBeenCalledWith({
+        email: 'rider@example.com',
+        options: { shouldCreateUser: true },
+      });
+
+      const verifyResponse = await invokeRoute(require('../auth.routes'), 'POST', '/verify-otp', {
+        body: { mode: 'login', email: 'rider@example.com', otp: '123456' },
+      });
+      expect(verifyResponse.status).toBe(200);
+      expect(mockVerifyOtp).toHaveBeenCalledWith({
+        email: 'rider@example.com',
+        token: '123456',
+        type: 'email',
+      });
+    });
+
+    test('login for an account with a phone still uses SMS', async () => {
+      const response = await invokeRoute(require('../auth.routes'), 'POST', '/send-otp', {
+        body: { mode: 'login', email: existingUser.email },
+      });
+
+      expect(response.status).toBe(200);
+      expect(response.body).toMatchObject({ channel: 'sms' });
+      expect(mockSignInWithOtp).toHaveBeenCalledWith({
+        phone: '+60123456789',
+        options: { shouldCreateUser: true, channel: 'sms' },
+      });
+    });
+  });
 });
