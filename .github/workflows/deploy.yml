@@ -16,7 +16,14 @@ jobs:
           script_stop: true
           script: |
             cd ~/carryon-backend
-            git pull origin main
+            # Hand edits made on the server would make `git pull` refuse to merge.
+            # Stash them (recoverable with `git stash list` / `git stash pop`)
+            # instead of failing the deploy. Ignored files like .env are untouched.
+            if ! git diff --quiet || ! git diff --cached --quiet; then
+              echo "Stashing local server changes:"; git status --short
+              git stash push -m "auto-stash before deploy $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            fi
+            git pull --ff-only origin main
             npm ci
             npx prisma generate
             npx prisma migrate deploy
