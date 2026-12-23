@@ -13,6 +13,10 @@ const {
 const MAX_TEXT = 160;
 const MAX_LONG_TEXT = 320;
 
+// The API and database are in different regions, so the many sequential writes in
+// a submission can exceed Prisma's 5s default. Keep below the app's 30s timeout.
+const SUBMISSION_TRANSACTION_OPTIONS = Object.freeze({ maxWait: 5000, timeout: 20000 });
+
 function optionalTrimmed(max = MAX_TEXT) {
   return z.string().trim().max(max).optional().nullable().transform((value) => value || '');
 }
@@ -63,7 +67,7 @@ const profileSchema = z.object({
   backgroundCheckConsent: z.boolean(),
   noOffencesDeclared: z.boolean(),
   agreementVersion: optionalTrimmed(80),
-}).strict();
+});
 
 const vehicleSchema = z.object({
   type: z.string().trim().min(1).max(40),
@@ -85,13 +89,13 @@ const vehicleSchema = z.object({
   insuranceCoverageType: optionalTrimmed(80),
   insuranceExpiry: nullableTrimmed(40),
   hasCommercialCover: z.boolean().optional().default(false),
-}).strict();
+});
 
 const documentSchema = z.object({
   type: z.string().trim().min(1).max(80),
   imageUrl: z.string().trim().min(1).max(500),
   expiryDate: nullableTrimmed(40),
-}).strict();
+});
 
 const onboardingSchema = z.object({
   profile: profileSchema,
@@ -99,11 +103,38 @@ const onboardingSchema = z.object({
   documents: z.array(documentSchema).max(32).default([]),
   agreementAccepted: z.literal(true),
   agreementVersion: z.string().trim().min(1).max(80),
-}).strict();
+});
+
+// Released apps can be ahead of this API, so unknown fields are dropped rather than
+// rejected. Returns field names only; values may be personal data.
+function unknownSubmissionFields(body) {
+  const isObject = (value) => !!value && typeof value === 'object' && !Array.isArray(value);
+  const unknownKeys = (value, schema, prefix = '') => (isObject(value)
+    ? Object.keys(value)
+      .filter((key) => !Object.hasOwn(schema.shape, key))
+      .map((key) => `${prefix}${key}`)
+    : []);
+  const documents = Array.isArray(body?.documents) ? body.documents.slice(0, 32) : [];
+
+  return [...new Set([
+    ...unknownKeys(body, onboardingSchema),
+    ...unknownKeys(body?.profile, profileSchema, 'profile.'),
+    ...unknownKeys(body?.vehicle, vehicleSchema, 'vehicle.'),
+    ...documents.flatMap((document) => unknownKeys(document, documentSchema, 'documents[].')),
+  ])].slice(0, 20).map((field) => field.slice(0, 80));
+}
 
 function parseOnboardingSubmission(body) {
+  const unknownFields = unknownSubmissionFields(body);
+  if (unknownFields.length > 0) {
+    console.warn('[driver-onboarding] ignoring unknown fields:', JSON.stringify(unknownFields));
+  }
+
   const result = onboardingSchema.safeParse(body);
   if (!result.success) {
+    console.warn('[driver-onboarding] submission rejected:', JSON.stringify(
+      result.error.issues.slice(0, 20).map(({ path, code }) => ({ field: path.join('.'), code }))
+    ));
     const err = new AppError('Invalid onboarding submission', 422);
     err.details = result.error.flatten();
     throw err;
@@ -313,7 +344,7 @@ async function submitDriverOnboarding(driverId, body, { db = prisma, actor } = {
         vehicle: true,
       },
     });
-  });
+  }, SUBMISSION_TRANSACTION_OPTIONS);
 }
 
 module.exports = {

@@ -88,6 +88,46 @@ describe('driver onboarding service', () => {
     expect(parsed.documents).toHaveLength(8);
   });
 
+  test('ignores unknown fields from newer apps and logs only their names', () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const base = validSubmission();
+      const parsed = parseOnboardingSubmission({
+        ...base,
+        newTopLevel: 'secret-value',
+        profile: { ...base.profile, newProfileField: 'secret-value', isVerified: true },
+        vehicle: { ...base.vehicle, newVehicleField: 'secret-value' },
+        documents: base.documents.map((document) => ({ ...document, newDocumentField: 'secret-value' })),
+      });
+
+      expect(JSON.stringify(parsed)).not.toContain('secret-value');
+      expect(parsed.profile).not.toHaveProperty('isVerified');
+      const logged = warn.mock.calls.flat().join(' ');
+      for (const field of ['newTopLevel', 'profile.newProfileField', 'vehicle.newVehicleField', 'documents[].newDocumentField']) {
+        expect(logged).toContain(field);
+      }
+      expect(logged).not.toContain('secret-value');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test('still rejects missing required details and logs the field without its value', () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const base = validSubmission();
+      expect(() => parseOnboardingSubmission({
+        ...base,
+        profile: { ...base.profile, bankName: '' },
+      })).toThrow('Invalid onboarding submission');
+      const logged = warn.mock.calls.flat().join(' ');
+      expect(logged).toContain('profile.bankName');
+      expect(logged).not.toContain(base.profile.bankAccountNumber);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   test('rejects foreign driver submissions', () => {
     expect(() => parseOnboardingSubmission(validSubmission({
       profile: {
@@ -151,6 +191,11 @@ describe('driver onboarding service', () => {
     };
 
     await submitDriverOnboarding('driver-1', validSubmission(), { db });
+
+    // Prisma's 5s default is too short for cross-region writes; the app gives up at 30s.
+    const transactionOptions = db.$transaction.mock.calls[0][1];
+    expect(transactionOptions.timeout).toBeGreaterThan(5000);
+    expect(transactionOptions.maxWait + transactionOptions.timeout).toBeLessThan(30000);
 
     expect(tx.driver.update).toHaveBeenCalledWith(expect.objectContaining({
       where: { id: 'driver-1' },
